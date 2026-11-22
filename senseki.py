@@ -79,6 +79,7 @@ Railwayのログに出る「戦績ツール ストレージ診断」を見て、
 """
 
 import asyncio
+import base64
 import json
 import io
 import os
@@ -371,6 +372,11 @@ AI_PERSONAL_MIN_MATCHES = 20      # 今のデッキでこれ未満の記録な�
 AI_PERSONAL_MIN_PAIR = 5          # 対面ごとの数字はこれ以上の試合数だけ渡す
 AI_PERSONAL_RECENT = 20           # 「直近」とみなす試合数
 AI_PERSONAL_STATE_PREFIX = "ai_personal_last_date:"
+AI_PERSONAL_CACHE_PREFIX = "ai_personal_cache:"   # 直近の分析結果（本人のみ）
+AI_PERSONAL_CACHE_HOURS = 24                      # 作成から、この時間は同じ結果を見られる
+AI_PERSONAL_DISCLAIMER = (
+    "-# 🤖 AI分析は開発中の補助機能です。内容の正しさは保証できません。参考程度にご覧ください。"
+)
 
 ENV_REPORT_AI_DISCLAIMER = (
     "-# 🤖 AI分析は開発中の機能です。集計の読み違いや、実際の環境と異なる内容を含む場合があります。"
@@ -3676,6 +3682,25 @@ class PanelAIButton(discord.ui.Button):
         await cog._show_personal_ai(interaction)
 
 
+class AIRefreshView(discord.ui.View):
+    """残っているAI分析の下に出す「新しく分析する」ボタン（本人のみ）"""
+
+    def __init__(self, user_id: str):
+        super().__init__(timeout=600)
+        self.user_id = user_id
+
+    @discord.ui.button(label="新しく分析する", emoji="🔄", style=discord.ButtonStyle.primary)
+    async def refresh(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if str(interaction.user.id) != self.user_id:
+            await interaction.response.send_message("これは本人用のボタンです。", ephemeral=True)
+            return
+        cog = interaction.client.get_cog("SensekiCog")
+        if cog is None:
+            await interaction.response.send_message("内部エラーです。", ephemeral=True)
+            return
+        await cog._show_personal_ai(interaction, refresh=True)
+
+
 # ---- 記録の確認・修正・削除・復元（Discord） ----
 PANEL_RECORDS_CUSTOM_ID = "senseki_panel_records_v1"
 NO_DECK_VALUE = "__none__"
@@ -6889,7 +6914,47 @@ class SensekiCog(commands.Cog):
         )
 
     # ---- 個人のAI分析（パネルの「🤖 AIで分析」） ----
-    async def _show_personal_ai(self, interaction: discord.Interaction):
+    async def _load_ai_cache(self, user_id: str, settings: dict):
+        """24時間以内で、今の設定（デッキ・クラス・形式）と同じ分析結果だけ返す。それ以外は None"""
+        raw = await get_state(AI_PERSONAL_CACHE_PREFIX + user_id)
+        if not raw:
+            return None
+        try:
+            c = json.loads(raw)
+            at = datetime.fromisoformat(c["at"])
+        except (ValueError, KeyError, TypeError):
+            return None
+        if datetime.now(JST) - at >= timedelta(hours=AI_PERSONAL_CACHE_HOURS):
+            return None
+        if (c.get("deck"), c.get("cls"), c.get("fmt")) != (
+            settings.get("my_deck"), settings.get("my_class"), settings.get("format")
+        ):
+            return None
+        c["_at"] = at
+        return c
+
+    @staticmethod
+    def _ai_body(c: dict, notice: str = "") -> str:
+        at = c["_at"]
+        until = at + timedelta(hours=AI_PERSONAL_CACHE_HOURS)
+        body = (
+            f"🤖 **{c['deck']}のAI分析**（あなたの記録{c['n_mine']}戦・同じデッキのほかの人{c['n_every']}戦と比較）\n"
+            f"-# 🕒 {at.month}/{at.day} {at:%H:%M} に作成　{until.month}/{until.day} {until:%H:%M} まで見られます\n"
+            f"{c['text'][:1400]}\n"
+        )
+        if c.get("chart_b64"):
+            body += "📉 **もう少し勝率を上げたい対面**を、下の画像にまとめました。\n"
+        elif c.get("no_improve"):
+            body += f"📉 平均より勝率が低く、{IMPROVE_MIN_GAMES}戦以上当たっている対面は、今のところありません。\n"
+        if notice:
+            body += notice + "\n"
+        body += AI_PERSONAL_DISCLAIMER
+        return body
+
+    # ---- 個人のAI分析（パネルの「🤖 AIで分析」） ----
+    # 結果は作成から24時間残り、その間はボタンを押すと同じ結果が出る（回数に数えない）。
+    # 新しい分析は1日1回まで（「新しく分析する」ボタン、または期限が切れたあとにもう一度押す）
+    async def _show_personal_ai(self, interaction: discord.Interaction, refresh: bool = False):
         user_id = str(interaction.user.id)
         settings = await get_user_settings(user_id)
         if settings is None or not settings.get("my_deck"):
@@ -6900,9 +6965,33 @@ class SensekiCog(commands.Cog):
 
         today = datetime.now(JST).date().isoformat()
         state_key = AI_PERSONAL_STATE_PREFIX + user_id
-        if await get_state(state_key) == today:
+        used_today = (await get_state(state_key)) == today
+        cache = await self._load_ai_cache(user_id, settings)
+
+        if cache is not None and not refresh:
+            if used_today:
+                notice = "-# 新しい分析は1日1回です。明日になると「新しく分析する」で更新できます。"
+                view = None
+            else:
+                notice = "-# 新しく分析し直したいときは、下のボタンを押してください（今日1回だけ）。"
+                view = AIRefreshView(user_id)
+            kwargs = {"ephemeral": True}
+            if cache.get("chart_b64"):
+                kwargs["file"] = discord.File(
+                    io.BytesIO(base64.b64decode(cache["chart_b64"])), filename="improve_matchups.png"
+                )
+            if view is not None:
+                kwargs["view"] = view
+            await interaction.response.send_message(self._ai_body(cache, notice), **kwargs)
+            return
+
+        if used_today:
+            until = ""
+            if cache is not None:
+                u = cache["_at"] + timedelta(hours=AI_PERSONAL_CACHE_HOURS)
+                until = f"今の結果は{u.month}/{u.day} {u:%H:%M}まで見られます。"
             await interaction.response.send_message(
-                "🤖 AI分析は1日1回までです。また明日お試しください。", ephemeral=True
+                f"🤖 新しいAI分析は1日1回までです。明日また押してください。{until}", ephemeral=True
             )
             return
 
@@ -6957,18 +7046,26 @@ class SensekiCog(commands.Cog):
         chart = None
         if improve is not None:
             chart = await asyncio.to_thread(render_improve_chart, settings["my_deck"], improve)
-        body = (
-            f"🤖 **{settings['my_deck']}のAI分析**（あなたの記録{len(mine)}戦・同じデッキのほかの人{len(everyone)}戦と比較）\n"
-            f"{text[:1400]}\n"
-        )
-        if chart is not None:
-            body += "📉 **もう少し勝率を上げたい対面**を、下の画像にまとめました。\n"
-        elif improve is None:
-            body += f"📉 平均より勝率が低く、{IMPROVE_MIN_GAMES}戦以上当たっている対面は、今のところありません。\n"
-        body += ENV_REPORT_AI_DISCLAIMER
-        if chart is not None:
+        chart_bytes = chart.getvalue() if chart is not None else None
+        now = datetime.now(JST)
+        c = {
+            "at": now.isoformat(), "_at": now,
+            "deck": settings["my_deck"], "cls": settings["my_class"], "fmt": settings["format"],
+            "n_mine": len(mine), "n_every": len(everyone), "text": text,
+            "chart_b64": base64.b64encode(chart_bytes).decode("ascii") if chart_bytes else None,
+            "no_improve": improve is None,
+        }
+        try:
+            await set_state(
+                AI_PERSONAL_CACHE_PREFIX + user_id,
+                json.dumps({k: v for k, v in c.items() if k != "_at"}, ensure_ascii=False),
+            )
+        except Exception as e:  # 保存に失敗しても今回の結果は出す
+            print(f"⚠️ AI分析結果の保存に失敗しました: {type(e).__name__}: {e}")
+        body = self._ai_body(c, "-# この結果は24時間、同じボタンからもう一度見られます。")
+        if chart_bytes:
             await interaction.followup.send(
-                body, file=discord.File(chart, filename="improve_matchups.png"), ephemeral=True
+                body, file=discord.File(io.BytesIO(chart_bytes), filename="improve_matchups.png"), ephemeral=True
             )
         else:
             await interaction.followup.send(body, ephemeral=True)
