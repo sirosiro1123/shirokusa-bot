@@ -305,7 +305,15 @@ ENV_SCHEDULE = [
     ("2026-08-beyond-2", datetime(2026, 8, 27, 0, 0, tzinfo=JST)),
     # 新弾（2026-10-28）のメンテナンス開始時刻で切り替え
     ("2026-10-beyond-3", datetime(2026, 10, 28, 10, 0, tzinfo=JST)),
+    # 2026-11-26 のカード能力調整（6枚・すべて強化）。メンテ終了予定の17:00から別の環境として集計する
+    ("2026-11-beyond-3b", datetime(2026, 11, 26, 17, 0, tzinfo=JST)),
 ]
+
+# 新弾ではなく「能力調整だけ」で環境を分けたときに、次の2つを自動で行う（何度動かしても同じ結果になる）。
+#   1. 開始日時より後に前の環境IDで記録されてしまった試合を、新しい環境IDへ移す
+#   2. 新しい環境にデッキ名の候補がまだ無ければ、前の環境のデッキ名（公式マーク・使用回数）を引き継ぐ
+# 形式：{新しい環境ID: 前の環境ID}
+ENV_CARRYOVER = {"2026-11-beyond-3b": "2026-10-beyond-3"}
 
 
 def current_env_id(now: datetime = None) -> str:
@@ -432,7 +440,7 @@ def _parse_role_ids(raw: str) -> set:
 # ②（全体平均との比較）を、有料化前に環境限定で無料開放する環境IDの一覧。
 # ここに入っている環境の間だけ全員無料。新しい環境も無料開放を続けるなら、
 # ENV_SCHEDULE に追加した環境IDをここにも足すこと。
-PREMIUM_FREE_ENV_IDS = {"2026-08-beyond-2", "2026-10-beyond-3"}
+PREMIUM_FREE_ENV_IDS = {"2026-08-beyond-2", "2026-10-beyond-3", "2026-11-beyond-3b"}
 
 
 def premium_free_this_env() -> bool:
@@ -736,8 +744,44 @@ def _init_db_sync():
         conn.close()
 
 
+def _apply_env_carryover_sync():
+    """ENV_CARRYOVER の設定どおりに、試合とデッキ名を新しい環境へそろえる（何度動かしても同じ）"""
+    starts = {e: st for e, st in ENV_SCHEDULE}
+    conn = _connect()
+    try:
+        for new_env, prev_env in ENV_CARRYOVER.items():
+            start = starts.get(new_env)
+            if start is None:
+                continue
+            start_iso = start.isoformat()
+            moved = 0
+            for table in ("matches", "matches_deleted"):
+                cur = conn.execute(
+                    f"UPDATE {table} SET env_id = ? WHERE env_id = ? AND recorded_at >= ?",
+                    (new_env, prev_env, start_iso),
+                )
+                moved += cur.rowcount
+            has_names = conn.execute(
+                "SELECT 1 FROM deck_names WHERE env_id = ? LIMIT 1", (new_env,)
+            ).fetchone()
+            copied = 0
+            if has_names is None:
+                cur = conn.execute(
+                    "INSERT INTO deck_names (class_name, deck_name, use_count, is_official, env_id) "
+                    "SELECT class_name, deck_name, use_count, is_official, ? FROM deck_names WHERE env_id = ?",
+                    (new_env, prev_env),
+                )
+                copied = cur.rowcount
+            conn.commit()
+            if moved or copied:
+                print(f"🔁 環境の引き継ぎ（{prev_env} → {new_env}）：試合{moved}件を移動、デッキ名{copied}件を複製")
+    finally:
+        conn.close()
+
+
 async def init_db():
     await asyncio.to_thread(_init_db_sync)
+    await asyncio.to_thread(_apply_env_carryover_sync)
 
 
 def _get_user_settings_sync(user_id: str):

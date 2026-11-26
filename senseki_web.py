@@ -12,6 +12,7 @@ BOT（senseki.py）と同じプロセスの中で動く小さなWebサーバー�
   ・記録がみんなの集計・戦歴シートに反映される
   ・自分の全記録の一覧・修正・取消、ランクの更新
   ・クラス対面別の勝率、自分用の質問のヒント、質問・相談（Discordへ投稿）
+  ・「実力」タブ：自分の勝率を、同じデッキのほかの人（少なければ記録者全体）と、相手構成をそろえて比べる
 
 【Railwayの変数】
   WEB_SESSION_SECRET     必須。ログイン状態の署名用のランダムな長い文字列（これが無いとWebは起動しない）
@@ -224,63 +225,6 @@ def _count_today_sync(uid: str) -> int:
         conn.close()
 
 
-def _ensure_edit_log(conn):
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS web_match_edits (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            match_id INTEGER NOT NULL,
-            user_id TEXT NOT NULL,
-            edited_at TEXT NOT NULL,
-            action TEXT NOT NULL,
-            before_json TEXT,
-            after_json TEXT
-        )
-    """)
-
-
-def _update_match_sync(uid: str, match_id: int, fields: dict):
-    conn = S._connect()
-    try:
-        _ensure_edit_log(conn)
-        row = conn.execute("SELECT * FROM matches WHERE id = ? AND user_id = ?", (match_id, uid)).fetchone()
-        if row is None:
-            return False
-        before = dict(row)
-        conn.execute(
-            "UPDATE matches SET opp_class = ?, opp_deck = ?, is_first = ?, is_win = ? WHERE id = ? AND user_id = ?",
-            (fields["opp_class"], fields["opp_deck"], fields["is_first"], fields["is_win"], match_id, uid),
-        )
-        conn.execute(
-            "INSERT INTO web_match_edits (match_id, user_id, edited_at, action, before_json, after_json) "
-            "VALUES (?, ?, ?, 'update', ?, ?)",
-            (match_id, uid, datetime.now(S.JST).isoformat(),
-             json.dumps({k: before[k] for k in ("opp_class", "opp_deck", "is_first", "is_win")}, ensure_ascii=False),
-             json.dumps(fields, ensure_ascii=False)),
-        )
-        conn.commit()
-        return True
-    finally:
-        conn.close()
-
-
-def _log_delete_sync(uid: str, match_id: int):
-    conn = S._connect()
-    try:
-        _ensure_edit_log(conn)
-        row = conn.execute("SELECT * FROM matches WHERE id = ? AND user_id = ?", (match_id, uid)).fetchone()
-        if row is None:
-            return False
-        conn.execute(
-            "INSERT INTO web_match_edits (match_id, user_id, edited_at, action, before_json, after_json) "
-            "VALUES (?, ?, ?, 'delete', ?, NULL)",
-            (match_id, uid, datetime.now(S.JST).isoformat(), json.dumps(dict(row), ensure_ascii=False)),
-        )
-        conn.commit()
-        return True
-    finally:
-        conn.close()
-
-
 def _compute_user_stats(rows: list) -> dict:
     total = len(rows)
     wins = sum(1 for r in rows if r["is_win"])
@@ -308,6 +252,127 @@ def _compute_user_stats(rows: list) -> dict:
         "second": part([r for r in rows if not r["is_first"]]),
         "classes": classes, "decks": decks[:8],
     }
+
+
+# ホーム画面に追加したときのアイコン（青い背景に右上がりの棒グラフ）
+ICON_192_B64 = "iVBORw0KGgoAAAANSUhEUgAAAMAAAADACAIAAADdvvtQAAACVklEQVR42u3csVHDQBBA0ZVGKXXQEIFdgMmphJwGSNwQbZgGnJqEYaRjdu/u/RwfY71ZaWzfLafLLaS9rd4CASSABJAAkgASQAJIAEkACSABJIAkgASQABJAEkACSAAJIAEkASSABJAAkgASQAJIAEkACSD96Pntmv4/bC4DMQBBk9biiLvexXy9v5hAxPQaQNAANJmY3HsWQF3OmFJoADJmACIGIDemTtEAZMwARAxA0ABEzCExnx9Puxc9v36H78KmnTFH6JRiNDigmjemVnoqGNqI8Sgz9QTq7oOZtuMnfQhtxowpMj4gYgDyjQFAxoxKASIGoMygAYgYgI6B+P0uRgxAxgxAxCiqHq5AD0ACSAJIAAkgASQBJIAEkACSABJAAkgASQAp/Kg+amw3LnLGCkD90Xn885kZrfREyfMSABJAxo8hBJAAEkACSAJIAAkgASQBJIAEkAASQBJAAkgACSAJIAEkgASQBJBi7J2pR3bG2GI8NaDjm6psMZ73FtZwS97MW4w9AwmgAjPDEDKBBJAAkgASQAJIAEkACSABJIAkgASQABJAAkgCSAAJIAEkASSABJAAkgASQAJIAEkACSABFPEPZ4r9/QXbLp21bmSfyzbUBMp6KxMvYfqpfuswV33H6zRZOmvdImdCLqfLLaY/pXX30lnr1jlRtBAgeYgWQBJAAkgACSAJIAEkgASQBJAAEkACSAJIAAkgASSAJIAEkAASQBJAAkgACSAJIAEkgASQBJAAEkACSABJAAkgASSAJIAEkAASQBJAAkgACSDpsTuOWqGxaAHJswAAAABJRU5ErkJggg=="
+ICON_512_B64 = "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"
+
+# ---- 「実力」：自分の成績とほかの人の成績を、相手の構成をそろえて比べる ----
+SKILL_MIN_GAMES = S.AI_PERSONAL_MIN_MATCHES   # 今のデッキでこれ未満なら表示しない（AI分析と同じ）
+SKILL_PEER_MIN_GAMES = 5      # 「ほかの人」として数える最低試合数（その集団の中で）
+SKILL_PEERS_FOR_DECK = 5      # 同じデッキのほかの人がこの人数以上なら、同じデッキの人と比べる。足りなければ記録者全体
+SKILL_BASE_MIN_N = {"deck": 5, "all": 10}   # 相手クラスごとの「ほかの人の勝率」に必要な試合数
+SKILL_COVER_MIN = 0.6         # 比べられる試合が、自分の試合のこの割合以上ないと目安を出さない
+SKILL_MARK_GAP = 6            # 対面ごとの色分け（±6pt）
+SKILL_LEVEL_GAP = 4           # 「平均より上／下」とみなす差（pt）
+
+
+def _active_peers(rs: list, min_games: int) -> list:
+    cnt: dict = {}
+    for r in rs:
+        cnt[r["user_id"]] = cnt.get(r["user_id"], 0) + 1
+    return [r for r in rs if cnt[r["user_id"]] >= min_games]
+
+
+def _wr(rs: list):
+    n = len(rs)
+    return n, ((sum(1 for r in rs if r["is_win"]) / n * 100) if n else None)
+
+
+def _compute_skill(rows: list, settings: dict, uid: str) -> dict:
+    fmt, cls, deck = settings["format"], settings["my_class"], settings["my_deck"]
+    rows = [r for r in rows if r["format"] == fmt]
+    mine = [r for r in rows if r["user_id"] == uid and r["my_class"] == cls and r["my_deck"] == deck]
+    out = {"ready": False, "deck": deck, "cls": cls, "n": len(mine), "need": max(SKILL_MIN_GAMES - len(mine), 0)}
+    if len(mine) < SKILL_MIN_GAMES:
+        return out
+
+    others = [r for r in rows if r["user_id"] != uid]
+    deck_rows = _active_peers([r for r in others if r["my_class"] == cls and r["my_deck"] == deck], SKILL_PEER_MIN_GAMES)
+    all_rows = _active_peers(others, SKILL_PEER_MIN_GAMES)
+    deck_users = len({r["user_id"] for r in deck_rows})
+    all_users = len({r["user_id"] for r in all_rows})
+    mode = "deck" if deck_users >= SKILL_PEERS_FOR_DECK else "all"
+    base_rows = deck_rows if mode == "deck" else all_rows
+    min_n = SKILL_BASE_MIN_N[mode]
+
+    base_by_cls: dict = {}
+    for c in {r["opp_class"] for r in base_rows}:
+        n, rate = _wr([r for r in base_rows if r["opp_class"] == c])
+        if n >= min_n:
+            base_by_cls[c] = (n, rate)
+
+    covered = [r for r in mine if r["opp_class"] in base_by_cls]
+    out.update({"mode": mode, "deck_users": deck_users, "all_users": all_users})
+    if len(covered) < 15 or len(covered) / len(mine) < SKILL_COVER_MIN:
+        out["reason"] = "compare"
+        return out
+
+    actual = sum(1 for r in covered if r["is_win"]) / len(covered) * 100
+    expected = sum(base_by_cls[r["opp_class"]][1] for r in covered) / len(covered)
+    gap = actual - expected
+    e = min(max(expected / 100, 0.01), 0.99)
+    se = (e * (1 - e) / len(covered)) ** 0.5 * 100
+    level = "up" if gap >= SKILL_LEVEL_GAP else ("down" if gap <= -SKILL_LEVEL_GAP else "same")
+
+    n_all_mine, rate_mine = _wr(mine)
+    n_b, rate_b = _wr(base_rows)
+    n_a, rate_a = _wr(all_rows)
+    first_m = _wr([r for r in mine if r["is_first"]])
+    second_m = _wr([r for r in mine if not r["is_first"]])
+    first_b = _wr([r for r in base_rows if r["is_first"]])
+    second_b = _wr([r for r in base_rows if not r["is_first"]])
+
+    mine_by_cls: dict = {}
+    for r in mine:
+        mine_by_cls.setdefault(r["opp_class"], []).append(r)
+    classes = []
+    for c, rs in mine_by_cls.items():
+        if len(rs) < 3:
+            continue
+        n, rate = _wr(rs)
+        b = base_by_cls.get(c)
+        diff = (rate - b[1]) if b else None
+        mark = None if diff is None else ("r" if diff <= -SKILL_MARK_GAP else ("g" if diff >= SKILL_MARK_GAP else "w"))
+        classes.append({"cls": c, "n": n, "rate": rate, "base": b[1] if b else None, "diff": diff,
+                        "mark": mark, "small": n < 10})
+    classes.sort(key=lambda x: -x["n"])
+    weak = None
+    cand = [x for x in classes if x["diff"] is not None and x["n"] >= 5 and x["diff"] <= -SKILL_MARK_GAP]
+    if cand:
+        w = min(cand, key=lambda x: x["diff"])
+        weak = {"cls": w["cls"], "diff": w["diff"], "n": w["n"], "small": w["small"]}
+
+    # 勝率の推移：直近20戦の平均を1戦ごとに計算（点は多くても40個にまとめる）
+    W_ = 20
+    series = []
+    for i in range(W_, len(mine) + 1):
+        seg = mine[i - W_:i]
+        series.append((i, sum(1 for r in seg if r["is_win"]) / W_ * 100))
+    pts = series
+    if len(pts) > 40:
+        step = -(-len(pts) // 40)
+        pts = pts[::step]
+        if pts[-1][0] != series[-1][0]:
+            pts.append(series[-1])
+    trend = {"pts": [[i, round(v, 1)] for i, v in pts], "first": round(series[0][1], 1),
+             "last": round(series[-1][1], 1), "base": round(rate_b, 1) if rate_b is not None else None,
+             "who": mode}
+
+    out.update({
+        "trend": trend,
+        "ready": True, "covered": len(covered), "expected": expected, "actual": actual, "gap": gap,
+        "level": level, "noisy": abs(gap) < se,
+        "trust": "low" if len(mine) < 30 else ("mid" if len(mine) < 60 else "high"),
+        "mine": {"n": n_all_mine, "rate": rate_mine},
+        "deck_peer": {"users": deck_users, "n": n_b, "rate": rate_b} if mode == "deck" else None,
+        "all_peer": {"users": all_users, "n": n_a, "rate": rate_a},
+        "first": {"mine": first_m[1], "mine_n": first_m[0], "base": first_b[1]},
+        "second": {"mine": second_m[1], "mine_n": second_m[0], "base": second_b[1]},
+        "classes": classes, "weak": weak,
+    })
+    return out
 
 
 async def _env_data():
@@ -371,6 +436,25 @@ def build_app(bot) -> web.Application:
     @routes.get("/")
     async def index(request):
         return web.Response(text=INDEX_HTML, content_type="text/html")
+
+    @routes.get("/manifest.webmanifest")
+    async def manifest(request):
+        return web.json_response({
+            "name": "しろくさ 戦績ツール", "short_name": "戦績ツール", "start_url": "/", "display": "standalone",
+            "background_color": "#1c1f2a", "theme_color": "#1c1f2a", "lang": "ja",
+            "icons": [{"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+                      {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"}],
+        }, content_type="application/manifest+json")
+
+    @routes.get("/icon-192.png")
+    async def icon192(request):
+        return web.Response(body=base64.b64decode(ICON_192_B64), content_type="image/png",
+                            headers={"Cache-Control": "public, max-age=86400"})
+
+    @routes.get("/icon-512.png")
+    async def icon512(request):
+        return web.Response(body=base64.b64decode(ICON_512_B64), content_type="image/png",
+                            headers={"Cache-Control": "public, max-age=86400"})
 
     @routes.get("/health")
     async def health(request):
@@ -503,16 +587,33 @@ def build_app(bot) -> web.Application:
             await S.insert_personal_variant(match_id, uid, variant)
         return _json({"id": match_id})
 
+    def _result(ok, msg, extra=None):
+        if ok:
+            return _json(dict({"ok": True, "message": msg}, **(extra or {})))
+        status = 429 if "1日" in msg else (404 if "見つかりません" in msg or "戻せる" in msg else 400)
+        return _err(msg, status)
+
     @routes.delete(r"/api/match/{mid:\d+}")
     async def api_match_delete(request):
         sess, m, err = await require_member(request)
         if err:
             return err
         mid = int(request.match_info["mid"])
-        if not await asyncio.to_thread(_log_delete_sync, sess["u"], mid):
-            return _err("記録が見つかりません。", 404)
-        await S.delete_match_by_id(sess["u"], mid)
-        return _json({"ok": True})
+        if request.query.get("undo"):
+            # 記録した直後（10分以内）の取り消し。1日の上限には数えない
+            rec = await S.get_user_match(sess["u"], mid)
+            if rec is None:
+                return _err("記録が見つかりません。", 404)
+            try:
+                age = datetime.now(S.JST) - datetime.fromisoformat(rec["recorded_at"])
+            except ValueError:
+                age = timedelta(days=1)
+            if age > timedelta(minutes=10):
+                return _err("記録から時間がたっているため、「成績」タブの全記録から削除してください。", 400)
+            await S.delete_match_by_id(sess["u"], mid)
+            return _json({"ok": True})
+        ok, msg, _ = await S.delete_match_checked(sess["u"], mid, "web")
+        return _result(ok, msg)
 
     @routes.patch(r"/api/match/{mid:\d+}")
     async def api_match_update(request):
@@ -531,12 +632,27 @@ def build_app(bot) -> web.Application:
             return _err("相手デッキが候補にありません。")
         if not isinstance(body.get("is_first"), bool) or not isinstance(body.get("is_win"), bool):
             return _err("先攻・後攻と勝敗を選んでください。")
-        fields = {"opp_class": opp_class, "opp_deck": opp_deck,
-                  "is_first": 1 if body["is_first"] else 0, "is_win": 1 if body["is_win"] else 0}
-        if not await asyncio.to_thread(_update_match_sync, sess["u"], int(request.match_info["mid"]), fields):
-            return _err("記録が見つかりません。", 404)
-        S.mark_dirty()
-        return _json({"ok": True})
+        ok, msg, _ = await S.edit_match(sess["u"], int(request.match_info["mid"]), {
+            "opp_class": opp_class, "opp_deck": opp_deck, "is_first": body["is_first"], "is_win": body["is_win"]}, "web")
+        return _result(ok, msg)
+
+    @routes.get("/api/deleted")
+    async def api_deleted(request):
+        sess, m, err = await require_member(request)
+        if err:
+            return err
+        rows = await S.list_user_matches(sess["u"], 10, deleted=True)
+        return _json({"items": [
+            {"id": r["id"], "t": (r["recorded_at"] or "")[5:16].replace("T", " "), "cls": r["opp_class"],
+             "deck": r["opp_deck"] or "", "first": bool(r["is_first"]), "win": bool(r["is_win"])} for r in rows]})
+
+    @routes.post(r"/api/match/{mid:\d+}/restore")
+    async def api_match_restore(request):
+        sess, m, err = await require_member(request)
+        if err:
+            return err
+        ok, msg, _ = await S.restore_match(sess["u"], int(request.match_info["mid"]), "web")
+        return _result(ok, msg)
 
     @routes.post("/api/rank")
     async def api_rank(request):
@@ -591,6 +707,17 @@ def build_app(bot) -> web.Application:
         if res["first"] and settings:
             out["first"] = dict(res["first"], url=_channel_url(cmap.get(settings["my_class"])))
         return _json(out)
+
+    @routes.get("/api/skill")
+    async def api_skill(request):
+        sess, m, err = await require_member(request)
+        if err:
+            return err
+        settings = await S.get_user_settings(sess["u"])
+        if not settings or not settings.get("my_deck"):
+            return _json({"ready": False, "reason": "settings"})
+        rows = await S.fetch_all_matches(env_only=True)
+        return _json(await asyncio.to_thread(_compute_skill, rows, settings, sess["u"]))
 
     @routes.post("/api/question")
     async def api_question(request):
@@ -670,6 +797,9 @@ INDEX_HTML = r'''<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="theme-color" content="#1c1f2a">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<meta name="apple-mobile-web-app-title" content="戦績ツール">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <title>しろくさ 戦績ツール</title>
 <style>
@@ -726,8 +856,8 @@ a{color:#aab6ff}
 "use strict";
 const $=(s)=>document.querySelector(s);
 const esc=(s)=>String(s==null?"":s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-let ME={}, tab=(function(){try{return localStorage.getItem("sw_tab")||"input"}catch(e){return "input"}})();
-let sel={cls:null,deck:"",first:null}, decks={}, last=null, ENV=null, ST=null, HINT=null, toastTimer=null;
+let ME={}, tab=(function(){try{const t=localStorage.getItem("sw_tab");return (t==="skill"||!t)?(t?"stats":"input"):t}catch(e){return "input"}})();
+let sel={cls:null,deck:"",first:null}, decks={}, last=null, ENV=null, ST=null, HINT=null, DEL=[], toastTimer=null, SK=null, askCls=null;
 const GK="sw_guest_v1";
 function gload(){try{return JSON.parse(localStorage.getItem(GK))||{r:[],seq:0}}catch(e){return {r:[],seq:0}}}
 function gsave(g){try{localStorage.setItem(GK,JSON.stringify(g))}catch(e){}}
@@ -784,6 +914,16 @@ function render(){
   else if(tab==="stats"){app.innerHTML=header()+`<div class="card">読み込み中…</div>`;loadStats()}
   else{app.innerHTML=header()+`<div class="card">読み込み中…</div>`;loadEnv()}
 }
+function installHint(){
+  try{
+    if(localStorage.getItem("sw_inst")==="1")return "";
+    if(window.matchMedia&&window.matchMedia("(display-mode: standalone)").matches)return "";
+    if(navigator.standalone)return "";
+  }catch(e){return ""}
+  const ios=/iPhone|iPad|iPod/.test(navigator.userAgent);
+  return `<div class="banner b-info">📲 <b>ホーム画面に追加</b>すると、アプリのようにすぐ開けます。<br><small>${ios?"Safari：共有ボタン →「ホーム画面に追加」":"Chrome：右上のメニュー →「ホーム画面に追加」（またはアプリをインストール）"}</small>
+   <div style="margin-top:6px"><button class="mini" style="border:0;background:#363b4e;color:#e6e8f0;border-radius:7px;padding:6px 10px;font-size:12px" data-act="hideinst">表示しない</button></div></div>`;
+}
 function viewInput(){
   const chips=(ME.classes||[]).map(c=>`<button class="chip ${sel.cls===c?"on":""}" data-act="cls" data-v="${esc(c)}">${esc(c)}</button>`).join("");
   const dl=sel.cls?(decks[sel.cls]||[]):[];
@@ -798,7 +938,7 @@ function viewInput(){
     </div><div style="margin-top:8px"><select data-act="rankpick"><option value="">ランクを選び直す…</option>${(ME.ladder||[]).map((l,i)=>`<option value="${i}">${esc(l.label)}</option>`).join("")}</select></div></div>`;
   }
   const hint=(!ME.logged_in&&ME.login_enabled)?`<p class="mute" style="text-align:center">ログインなしでも使えます。ログインすると、みんなの集計に反映され、クラス対面別の勝率なども見られます。</p>${loginBtn()}`:"";
-  return banner()+`
+  return banner()+installHint()+`
   <div class="card"><div class="lbl">① 相手クラス</div><div class="chips">${chips}</div>
     <div class="lbl" style="margin-top:12px">② 相手デッキ（任意）</div><select data-act="deck" ${sel.cls?"":"disabled"}>${opts}</select>
     <div class="lbl" style="margin-top:12px">③ 先攻 / 後攻</div><div class="seg"><button class="${sel.first===1?"on":""}" data-act="first" data-v="1">先攻</button><button class="${sel.first===0?"on":""}" data-act="first" data-v="0">後攻</button></div>
@@ -826,7 +966,7 @@ async function doRecord(win){
 }
 async function doUndo(){
   if(!last)return;
-  if(last.server){const r=await api("/api/match/"+last.id,"DELETE");if(!r.ok){toast(r.data.error||"取り消せませんでした");return}}
+  if(last.server){const r=await api("/api/match/"+last.id+"?undo=1","DELETE");if(!r.ok){toast(r.data.error||"取り消せませんでした");return}}
   else{const g=gload();g.r=g.r.filter(x=>x.id!==last.id);gsave(g)}
   last=null;toast("取り消しました");if(tab!=="input")render();
 }
@@ -838,8 +978,8 @@ function localStats(){
     recent:rs.slice(0,50).map(x=>({id:x.id,t:new Date(x.t).toLocaleString("ja-JP",{month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"}),cls:x.c,deck:x.d,first:x.f===1,win:!!x.w}))};
 }
 async function loadStats(){
-  if(isServer()){const r=await api("/api/stats");ST=r.ok?r.data:null;const h=await api("/api/hint");HINT=h.ok?h.data:null}
-  else{ST=localStats();HINT=null}
+  if(isServer()){const r=await api("/api/stats");ST=r.ok?r.data:null;const h=await api("/api/hint");HINT=h.ok?h.data:null;const dd=await api("/api/deleted");DEL=dd.ok?dd.data.items:[];const sk=await api("/api/skill");SK=sk.ok?sk.data:null}
+  else{ST=localStats();HINT=null;SK=null}
   if(tab!=="stats")return;
   $("#app").innerHTML=header()+viewStats();
 }
@@ -858,15 +998,26 @@ function recent(s){
 }
 function viewStats(){
   let h=banner()+summary(ST);
-  if(isServer()&&ST&&ST.classes&&ST.classes.length){
+  const sk=isServer()?skillParts(SK):null;
+  if(sk)h+=sk.head+sk.trend+sk.compare;
+  if(sk&&sk.classes){h+=sk.classes+sk.weak}
+  else if(isServer()&&ST&&ST.classes&&ST.classes.length){
     h+=`<div class="card"><div class="lbl">クラス対面別の勝率（相手クラスごと）</div><table><tr><th>相手</th><th class="r">戦</th><th class="r">勝率</th></tr>${ST.classes.map(c=>`<tr><td>${esc(c.cls)}</td><td class="r">${c.n}</td><td class="r ${c.rate>=60?"hi":c.rate<45?"lo":""}">${pct(c.rate)}</td></tr>`).join("")}</table>
     <small>試合数が少ないうちは偏ります。目安としてご覧ください。</small></div>`;
   }else if(!isServer()){
     h+=`<div class="lock">🔒 <b>クラス対面別の勝率・質問のヒント・質問する</b><br><span class="mute">Discordにログイン（サーバー参加）すると使えます。記録もみんなの集計に反映されます。</span><div style="margin-top:10px">${loginBtn()}${ME.invite_url?`<a class="btn sec" style="margin-top:8px" href="${esc(ME.invite_url)}">Discordサーバーに参加する</a>`:""}</div></div>`;
   }
+  if(sk&&sk.classes)h+=sk.note;
   if(isServer())h+=viewHint()+viewAsk();
   h+=recent(ST);
+  h+=deletedCard();
   return h;
+}
+function deletedCard(){
+  if(!isServer()||!DEL||!DEL.length)return "";
+  return `<div class="card"><div class="lbl">♻️ 削除した記録（7日以内なら戻せます）</div>${DEL.map(x=>`
+   <div class="item"><span class="${x.win?"w":"l"}">${x.win?"勝":"負"}</span><span class="grow">vs ${esc(x.cls)}${x.deck?`（${esc(x.deck)}）`:""}<small> ${x.first?"先":"後"}・${esc(x.t)}</small></span>
+   <button class="mini" data-act="restore" data-id="${x.id}">戻す</button></div>`).join("")}</div>`;
 }
 function viewHint(){
   if(!HINT)return "";
@@ -888,6 +1039,69 @@ function viewAsk(){
   <label style="display:block;margin:8px 0;font-size:14px"><input type="checkbox" id="q-attach" checked> 📎 自分の戦績を添付する（使用デッキ・ランク・勝率）</label>
   <button class="btn pri" data-act="ask">質問を投稿する</button></div>`;
 }
+/* ---------- 実力（自分とほかの人の比較。成績タブの中に表示） ---------- */
+const sgn=(v)=>(v>=0?"+":"−")+Math.abs(v).toFixed(1);
+function skillBar(label,rate,color){
+  return `<div style="display:flex;align-items:center;gap:8px;margin:7px 0;font-size:13px"><span class="mute" style="width:112px">${label}</span>
+  <span style="flex:1;height:10px;background:#1c1f2a;border-radius:5px;position:relative"><i style="position:absolute;left:0;top:0;bottom:0;width:${Math.max(0,Math.min(100,rate||0))}%;background:${color};border-radius:5px"></i></span>
+  <b style="width:48px;text-align:right">${pct(rate)}</b></div>`;
+}
+function trendCard(d){
+  const t=d.trend;if(!t||!t.pts||t.pts.length<2)return "";
+  const vals=t.pts.map(x=>x[1]).concat(t.base!=null?[t.base]:[]);
+  let lo=Math.max(0,Math.floor((Math.min.apply(null,vals)-5)/10)*10),hi=Math.min(100,Math.ceil((Math.max.apply(null,vals)+5)/10)*10);
+  if(hi-lo<30){hi=Math.min(100,lo+30)}
+  const X0=34,X1=312,Y0=14,Y1=124,i0=t.pts[0][0],i1=t.pts[t.pts.length-1][0];
+  const px=(i)=>X0+(i1===i0?0:(i-i0)/(i1-i0)*(X1-X0)),py=(v)=>Y1-(v-lo)/(hi-lo)*(Y1-Y0);
+  let grid="";for(let v=lo;v<=hi;v+=10)grid+=`<line x1="${X0}" y1="${py(v)}" x2="${X1}" y2="${py(v)}" stroke="#2f3447"/><text x="2" y="${py(v)+3}" fill="#9aa1b8" font-size="9">${v}%</text>`;
+  const line=t.pts.map(x=>px(x[0]).toFixed(1)+","+py(x[1]).toFixed(1)).join(" ");
+  const lx=px(i1),ly=py(t.pts[t.pts.length-1][1]);
+  const base=t.base!=null?`<line x1="${X0}" y1="${py(t.base)}" x2="${X1}" y2="${py(t.base)}" stroke="#8a90aa" stroke-dasharray="4 3"/><text x="${X0+4}" y="${py(t.base)+11}" fill="#9aa1b8" font-size="9">${t.who==="deck"?"同じデッキのほかの人":"記録者全体"} ${Math.round(t.base)}%</text>`:"";
+  return `<div class="card"><div class="lbl">勝率の推移（直近20戦の平均）</div>
+   <svg viewBox="0 0 320 150" width="100%" role="img" aria-label="勝率の推移"><rect width="320" height="150" fill="#1c1f2a" rx="8"/>${grid}${base}
+   <polyline fill="none" stroke="#5865f2" stroke-width="2.5" stroke-linejoin="round" points="${line}"/><circle cx="${lx}" cy="${ly}" r="4" fill="#fff"/>
+   <g fill="#9aa1b8" font-size="9"><text x="${X0}" y="142">${i0}戦目</text><text x="${X1-30}" y="142">${i1}戦目</text></g></svg>
+   <div style="margin-top:6px;font-size:13px">直近20戦：<b class="${t.last>=t.first?"hi":"lo"}">${Math.round(t.last)}%</b>　<span class="mute">（${i0}戦目の時点は ${Math.round(t.first)}%）</span></div>
+   <small>1戦ごとの波は、20戦の平均でならして表示しています。今のデッキの記録だけです。</small></div>`;
+}
+function skillParts(d){
+  if(!d)return null;
+  const msg=(t)=>({head:`<div class="card"><div class="lbl">🎯 実力（ほかの人との比較）</div>${t}</div>`,trend:"",compare:"",classes:null,weak:"",note:""});
+  if(d.reason==="settings")return msg(`Discordの <b>🆕 初回設定</b> でデッキを登録すると、ここに表示されます。`);
+  if(!d.ready&&d.reason==="compare")return msg(`比べられる試合がまだ少ないため、表示できません。相手クラスがいろいろ当たるまで、記録を続けてください。<br><small>同じデッキを使う人が増えると、表示できるようになります。</small>`);
+  if(!d.ready)return msg(`あと<b>${d.need}戦</b>記録すると、ほかの人と比べた実力の目安が出ます。<br><small>今のデッキ（${esc(d.deck)}）で${d.n}戦（${d.n+d.need}戦から表示）</small>`);
+  const lv={up:["平均より上","hi"],same:["平均と同じくらい",""],down:["平均より下","lo"]}[d.level];
+  const trust={low:"参考値（30戦未満）",mid:"目安（30〜59戦）",high:"かなり目安になる数字です"}[d.trust];
+  const who=d.mode==="deck"?`同じデッキのほかの人（${d.deck_users}人）`:"記録者全体";
+  const gapW=Math.min(Math.abs(d.gap),20)/20*50;
+  const head=`<div class="card"><div class="lbl">🎯 あなたの実力の目安（${esc(d.deck)}・現環境）</div>
+   <div style="font-size:24px;font-weight:800" class="${lv[1]}">${lv[0]}　${sgn(d.gap)}pt</div>
+   <div class="mute">相手の構成（クラスの割合）をそろえて、${esc(who)}と比べています</div>
+   <div style="position:relative;height:12px;background:#1c1f2a;border-radius:6px;margin:12px 0 6px"><i style="position:absolute;left:50%;top:-3px;width:2px;height:18px;background:#fff"></i>
+    <i style="position:absolute;top:0;bottom:0;border-radius:6px;background:${d.gap>=0?"var(--win)":"var(--lose)"};${d.gap>=0?"left:50%":"right:50%"};width:${gapW}%"></i></div>
+   <div class="mute" style="display:flex;justify-content:space-between"><span>平均より下</span><span>平均</span><span>平均より上</span></div>
+   <div style="margin-top:10px;font-size:14px">この相手構成なら平均的に <b>${pct(d.expected)}</b> 勝てる → 実際は <b>${pct(d.actual)}</b>（${d.covered}戦で比較）</div>
+   <small>${esc(trust)}${d.noisy?"　差は誤差の範囲かもしれません。":""}</small></div>`;
+  const compare=`<div class="card"><div class="lbl">勝率を並べて比べる</div>
+   ${skillBar("あなた",d.mine.rate,"var(--pri)")}
+   ${d.deck_peer?skillBar(`同じデッキの<br>ほかの人（${d.deck_peer.users}人）`,d.deck_peer.rate,"#6f7790"):""}
+   ${skillBar(`記録者全体<br>（ほかの${d.all_peer.users}人）`,d.all_peer.rate,"#6f7790")}</div>`;
+  let classes=null;
+  if(d.classes&&d.classes.length){
+    classes=`<div class="card"><div class="lbl">相手クラス別（あなた／ほかの人／差）</div><table><tr><th>相手</th><th class="r">あなた</th><th class="r">ほかの人</th><th class="r">差</th></tr>
+    ${d.classes.map(c=>{const m=c.mark==="r"?"🔴":(c.mark==="g"?"🟢":(c.mark==="w"?"⚪":""));
+      return `<tr><td>${esc(c.cls)}<small> ${c.n}戦</small></td><td class="r">${pct(c.rate)}</td><td class="r">${pct(c.base)}</td><td class="r">${c.diff==null?"—":m+" "+sgn(c.diff)}${c.small?'<span class="tag">参考値</span>':""}</td></tr>`}).join("")}</table>
+    <small>🔴 6pt以上低い　🟢 6pt以上高い　⚪ 近い（10戦未満は参考値）。3戦未満の相手は出していません。</small></div>`;
+  }
+  const fs=`<div class="card"><div class="lbl">先攻・後攻（${esc(who)}と比べる）</div>
+   ${skillBar(`先攻（${d.first.mine_n}戦）`,d.first.mine,"var(--pri)")}${skillBar("　ほかの人",d.first.base,"#6f7790")}
+   ${skillBar(`後攻（${d.second.mine_n}戦）`,d.second.mine,"var(--pri)")}${skillBar("　ほかの人",d.second.base,"#6f7790")}</div>`;
+  const weak=d.weak?`<div class="card"><div class="lbl">伸びしろ</div>いちばん差が大きいのは <b>${esc(d.weak.cls)}戦（${sgn(d.weak.diff)}pt）</b> です。${d.weak.small?`<br><small>まだ試合数が少ないので、もう少し記録してから判断しましょう。</small>`:""}
+    <button class="btn pri" style="margin-top:10px" data-act="askcls" data-cls="${esc(d.weak.cls)}">❓ この対面について質問・相談する</button></div>`
+    :`<div class="card"><div class="lbl">伸びしろ</div>平均より6pt以上低く、5戦以上当たっている対面は、今のところありません。</div>`;
+  const note=`<div class="card"><div class="lbl">実力の数字の見方</div><small>・「ほかの人」は、自分以外で、その集団の中で5戦以上記録している人です<br>・ランク帯や、使うデッキの組み方で、勝率は大きく変わります<br>・順位や偏差値は、記録者が増えるまで出しません<br>・AIの文章ではなく、集計した数字だけで出しています</small></div>`;
+  return {head,trend:trendCard(d),compare:compare+fs,classes,weak,note};
+}
 /* ---------- 環境 ---------- */
 async function loadEnv(){
   if(!ENV){const r=await api("/api/env");ENV=r.ok?r.data:null}
@@ -907,6 +1121,7 @@ async function loadEnv(){
   $("#app").innerHTML=header()+h;
 }
 /* ---------- 修正シート ---------- */
+function sm(win,cls,deck,first){return (win?"勝ち":"負け")+"／"+cls+(deck?"（"+deck+"）":"")+"／"+(first?"先攻":"後攻")}
 async function openEdit(id){
   let rec;
   if(isServer())rec=(ST.recent||[]).find(x=>x.id==id);
@@ -918,11 +1133,12 @@ async function openEdit(id){
     const dl=decks[st.cls]||[];
     $("#layer").innerHTML=`<div class="sheet"><div>
      <div class="lbl">記録を修正</div>
+     <div class="mute" style="margin-bottom:10px">変更前：${esc(sm(rec.win,rec.cls,rec.deck,rec.first))}<br>変更後：${esc(sm(st.win,st.cls,st.deck,st.first))}</div>
      <div class="chips">${(ME.classes||[]).map(c=>`<button class="chip ${st.cls===c?"on":""}" data-e="cls" data-v="${esc(c)}">${esc(c)}</button>`).join("")}</div>
      <div style="height:10px"></div><select data-e="deck"><option value="">（デッキなし）</option>${dl.map(d=>`<option ${st.deck===d?"selected":""}>${esc(d)}</option>`).join("")}</select>
      <div style="height:10px"></div><div class="seg"><button class="${st.first?"on":""}" data-e="first" data-v="1">先攻</button><button class="${!st.first?"on":""}" data-e="first" data-v="0">後攻</button></div>
      <div style="height:10px"></div><div class="seg"><button class="${st.win?"on":""}" data-e="win" data-v="1">勝ち</button><button class="${!st.win?"on":""}" data-e="win" data-v="0">負け</button></div>
-     <div style="height:14px"></div><div class="row"><button class="btn sec" data-e="close">閉じる</button><button class="btn pri" data-e="save">保存する</button></div></div></div>`;
+     <div style="height:14px"></div><div class="row"><button class="btn sec" data-e="close">閉じる</button><button class="btn pri" data-e="save" ${(st.cls===rec.cls&&st.deck===rec.deck&&st.first===rec.first&&st.win===rec.win)?"disabled":""}>保存する</button></div></div></div>`;
   };
   draw();
   const layer=$("#layer");
@@ -947,7 +1163,9 @@ document.addEventListener("click",async(ev)=>{
   if(t){tab=t.dataset.tab;try{localStorage.setItem("sw_tab",tab)}catch(e){}render();return}
   const b=ev.target.closest("[data-act]");if(!b)return;
   const a=b.dataset.act;
-  if(a==="cls"){sel.cls=b.dataset.v;sel.deck="";await loadDecks(sel.cls);$("#app").innerHTML=header()+viewInput()}
+  if(a==="hideinst"){try{localStorage.setItem("sw_inst","1")}catch(e){}render();return}
+  if(a==="askcls"){const q=$("#q-cls");if(q){q.value=b.dataset.cls;q.scrollIntoView({block:"center",behavior:"smooth"})}}
+  else if(a==="cls"){sel.cls=b.dataset.v;sel.deck="";await loadDecks(sel.cls);$("#app").innerHTML=header()+viewInput()}
   else if(a==="first"){sel.first=+b.dataset.v;$("#app").innerHTML=header()+viewInput()}
   else if(a==="win"){await doRecord(b.dataset.v==="1")}
   else if(a==="undo"){await doUndo()}
@@ -957,8 +1175,9 @@ document.addEventListener("click",async(ev)=>{
     if(r.ok){ME.settings.rank=r.data.rank;toast("ランクを "+rk.label+" に更新しました");render()}else toast(r.data.error||"更新できませんでした");
   }
   else if(a==="edit"){await openEdit(b.dataset.id)}
+  else if(a==="restore"){const r=await api("/api/match/"+b.dataset.id+"/restore","POST");toast(r.ok?"元に戻しました":(r.data.error||"戻せませんでした"));loadStats()}
   else if(a==="del"){
-    if(!confirm("この記録を取り消しますか？"))return;
+    if(!confirm(isServer()?"この記録を削除しますか？（7日以内なら「削除した記録」から戻せます）":"この記録を取り消しますか？"))return;
     if(isServer()){const r=await api("/api/match/"+b.dataset.id,"DELETE");if(!r.ok){toast(r.data.error||"取り消せませんでした");return}}
     else{const g=gload();g.r=g.r.filter(x=>String(x.id)!==b.dataset.id);gsave(g)}
     toast("取り消しました");loadStats();
